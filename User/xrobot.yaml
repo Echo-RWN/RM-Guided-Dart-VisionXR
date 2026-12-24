@@ -1,0 +1,25 @@
+settings:
+  monitor_sleep_ms: 1000
+modules:
+  - module: local/RtspPreview
+    id: rtsp_preview
+    args:
+      - access_unit:
+          name: "preview/h264_nal"
+          domain: "vision"
+      - cfg:
+          port: 8554
+          fps: 30
+  - module: local/PreviewCore
+    id: preview_core
+    args:
+      - output:
+          name: "preview/h264_nal"
+          domain: "vision"
+      - cfg:
+          width: 640
+          height: 480
+          src_fps: 87
+          fps: 30
+          bitrate: 6000
+          gop: 30

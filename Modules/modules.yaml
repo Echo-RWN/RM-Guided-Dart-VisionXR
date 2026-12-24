@@ -1,0 +1,5 @@
+xrobot: 1.0.1
+modules:
+  - local/PreviewContract@main
+  - local/PreviewCore@main
+  - local/RtspPreview@main

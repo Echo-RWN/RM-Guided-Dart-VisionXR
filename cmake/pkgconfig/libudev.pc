@@ -1,0 +1,6 @@
+prefix=/usr
+Name: libudev
+Description: Local build-only libudev pkg-config shim for VisionXR
+Version: 0
+Libs:
+Cflags:

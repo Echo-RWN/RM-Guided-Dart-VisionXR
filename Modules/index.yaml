@@ -1,0 +1,6 @@
+namespace: local
+modules:
+  - ../LocalModules/PreviewContract
+  - ../LocalModules/PreviewCore
+  - ../LocalModules/RtspPreview
+bsps: []

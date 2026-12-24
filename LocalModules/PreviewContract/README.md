@@ -1,0 +1,41 @@
+# PreviewContract
+
+## 1. 模块作用
+
+Preview topic contracts
+
+<!-- 模块做什么、何时运行：中文一段，英文一段。
+     What the Module does and when it runs: a Chinese paragraph, then an English one. -->
+
+## 2. 构造接口
+
+```cpp
+PreviewContract();
+```
+
+## 3. Topic
+
+<!-- 发布和订阅的 Topic：名称、类型和用途；没有时写“无 / None”。
+     Topics published and subscribed: name, type and purpose; None when there are none. -->
+
+## 4. 配置示例
+
+`xrobot instance add` 按下面的形式写出实例。依赖参数留空，填为 BSP 中用 `XR_REGISTER` 注册的名字或前面实例的 id。
+
+`xrobot instance add` writes the instance in the form below. The dependencies are left empty and take names the BSP registers with `XR_REGISTER` or ids of earlier instances.
+
+```yaml
+modules:
+  - module: PreviewContract
+    id: previewcontract_0
+```
+
+## 5. 依赖与硬件
+
+模块依赖 / Module dependencies:
+
+无 / None
+
+硬件 / Hardware:
+
+无 / None
