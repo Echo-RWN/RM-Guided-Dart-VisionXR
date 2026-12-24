@@ -20,13 +20,18 @@
 #define RP_GREEN_MAX_U 120
 #define RP_GREEN_MAX_V 120
 #define RP_GREEN_DETECT_SCALE 2
+#define RP_GREEN_ROI_MARGIN 30
+#define RP_GREEN_ROI_MIN 80
+#define RP_GREEN_ROI_MAX 240
 #define RP_GREEN_MIN_AREA 1
-#define RP_GREEN_MAX_AREA 10000
+#define RP_GREEN_MAX_AREA 20000
 #define RP_GREEN_CLOSE_RADIUS 0
 #define RP_GREEN_CLOSE_ITERS 0
 #define RP_GREEN_CLUSTER_DIST 6.0f
-#define RP_GREEN_GATE 22.0f
+#define RP_GREEN_GATE 44.0f
 #define RP_GREEN_CENTER_PRIOR 0.10f
+#define RP_GREEN_MAX_MISSED 15
+#define RP_GREEN_COAST_DAMP 0.9f
 
 typedef struct {
   int valid;
@@ -48,6 +53,7 @@ typedef struct {
   int valid;
   float cx, cy;
   float vx, vy;
+  int bw, bh;   /* last accepted bbox size in full-frame pixels */
   int age;
   int missed;
 } RPGreenTrack;
@@ -253,7 +259,9 @@ void rp_green_reset(void)
 }
 
 static int build_measure(const VIDEO_FRAME_INFO_S *frame,
-                         uint32_t width, uint32_t height)
+                         uint32_t width, uint32_t height,
+                         uint32_t roi_x0, uint32_t roi_y0,
+                         uint32_t scale, uint32_t dw, uint32_t dh)
 {
   const VIDEO_FRAME_S *vf = &frame->stVFrame;
   const uint8_t *y_plane = vf->pu8VirAddr[0];
@@ -278,11 +286,8 @@ static int build_measure(const VIDEO_FRAME_INFO_S *frame,
     return -2;
   }
 
-  uint32_t dw = (width + RP_GREEN_DETECT_SCALE - 1) / RP_GREEN_DETECT_SCALE;
-  uint32_t dh = (height + RP_GREEN_DETECT_SCALE - 1) / RP_GREEN_DETECT_SCALE;
-
   for (uint32_t y = 0; y < dh; y++) {
-    uint32_t sy = y * RP_GREEN_DETECT_SCALE;
+    uint32_t sy = roi_y0 + y * scale;
     uint32_t uv_y = sy >> 1;
     const uint8_t *yrow = y_plane + (size_t)sy * vf->u32Stride[0];
     const uint8_t *uvrow = NULL;
@@ -290,7 +295,7 @@ static int build_measure(const VIDEO_FRAME_INFO_S *frame,
       uvrow = uv_plane + (size_t)uv_y * vf->u32Stride[1];
 
     for (uint32_t x = 0; x < dw; x++) {
-      uint32_t sx = x * RP_GREEN_DETECT_SCALE;
+      uint32_t sx = roi_x0 + x * scale;
       uint32_t uv_x = sx >> 1;
       int yy = (int)yrow[sx];
       int uu, vv;
@@ -619,14 +624,19 @@ static void merge_components(uint32_t count, uint32_t width, uint32_t height,
 
 static float score_cluster(const RPGreenRegion *c,
                            uint32_t width, uint32_t height,
+                           uint32_t roi_x0, uint32_t roi_y0, uint32_t scale,
                            int predicted, float px, float py,
                            int track_age)
 {
+  /* Convert grid-local center to full-frame pixel coordinates. */
+  float fcx = (float)roi_x0 + c->cx * (float)scale;
+  float fcy = (float)roi_y0 + c->cy * (float)scale;
+
   float diag = sqrtf((float)width * width + (float)height * height);
-  float center_dist = sqrtf((c->cx - (float)width / 2.0f) *
-                                (c->cx - (float)width / 2.0f) +
-                            (c->cy - (float)height / 2.0f) *
-                                (c->cy - (float)height / 2.0f)) / diag;
+  float center_dist = sqrtf((fcx - (float)width / 2.0f) *
+                                (fcx - (float)width / 2.0f) +
+                            (fcy - (float)height / 2.0f) *
+                                (fcy - (float)height / 2.0f)) / diag;
 
   float s = 0.0f;
   s += logf(1.0f + (float)c->area) * 0.55f;
@@ -637,8 +647,8 @@ static float score_cluster(const RPGreenRegion *c,
   s += RP_GREEN_CENTER_PRIOR * (1.0f - center_dist);
 
   if (predicted) {
-    float d = sqrtf((c->cx - px) * (c->cx - px) +
-                    (c->cy - py) * (c->cy - py));
+    float d = sqrtf((fcx - px) * (fcx - px) +
+                    (fcy - py) * (fcy - py));
     if (d <= RP_GREEN_GATE) {
       s += 3.0f * (1.0f - d / RP_GREEN_GATE);
       s += (track_age < 20 ? track_age : 20) * 0.05f;
@@ -648,6 +658,20 @@ static float score_cluster(const RPGreenRegion *c,
   }
 
   return s;
+}
+
+/* Inertial coasting while the target is missed: advance the track by its
+   last velocity each frame with damping, so the ROI and the smoothing
+   prediction (both derived from g_track) follow fast motion together. */
+static void rp_green_track_coast(void)
+{
+  g_track.cx += g_track.vx * 0.005f;
+  g_track.cy += g_track.vy * 0.005f;
+  g_track.vx *= RP_GREEN_COAST_DAMP;
+  g_track.vy *= RP_GREEN_COAST_DAMP;
+  g_track.missed++;
+  if (g_track.missed > RP_GREEN_MAX_MISSED)
+    memset(&g_track, 0, sizeof(g_track));
 }
 
 int rp_green_detect(const VIDEO_FRAME_INFO_S *frame, RPGreenResult *out,
@@ -676,6 +700,41 @@ int rp_green_detect(const VIDEO_FRAME_INFO_S *frame, RPGreenResult *out,
   if (width == 0 || height == 0 ||
       width > RP_GREEN_MAX_W || height > RP_GREEN_MAX_H)
     return -2;
+
+  /* ROI follows the tracked target at full resolution; fall back to
+     full-frame downsampled search whenever no target is tracked. */
+  uint32_t roi_x0 = 0, roi_y0 = 0;
+  uint32_t scale = RP_GREEN_DETECT_SCALE;
+  uint32_t dw = (width + scale - 1) / scale;
+  uint32_t dh = (height + scale - 1) / scale;
+  if (g_track.valid) {
+    /* Dynamic ROI: last accepted bbox + fixed margin, clamped to [MIN, MAX].
+       If the required side exceeds MAX, fall back to full-frame scale=2. */
+    int need = (g_track.bw > g_track.bh ? g_track.bw : g_track.bh) +
+               2 * RP_GREEN_ROI_MARGIN;
+    if (need <= RP_GREEN_ROI_MAX) {
+      int side = need;
+      if (side < RP_GREEN_ROI_MIN) side = RP_GREEN_ROI_MIN;
+      float pred_x = g_track.cx + g_track.vx * 0.005f;
+      float pred_y = g_track.cy + g_track.vy * 0.005f;
+      int cx = (int)(pred_x + 0.5f);
+      int cy = (int)(pred_y + 0.5f);
+      int half = side / 2;
+      int x0 = cx - half;
+      int y0 = cy - half;
+      if (x0 < 0) x0 = 0;
+      if (y0 < 0) y0 = 0;
+      if (x0 + side > (int)width) x0 = (int)width - side;
+      if (y0 + side > (int)height) y0 = (int)height - side;
+      if (x0 < 0) x0 = 0;
+      if (y0 < 0) y0 = 0;
+      roi_x0 = (uint32_t)x0;
+      roi_y0 = (uint32_t)y0;
+      scale = 1;
+      dw = (uint32_t)side;
+      dh = (uint32_t)side;
+    }
+  }
 
   {
     VIDEO_FRAME_INFO_S mapped = *frame;
@@ -729,7 +788,8 @@ int rp_green_detect(const VIDEO_FRAME_INFO_S *frame, RPGreenResult *out,
     }
 
     uint64_t stage0 = monotonic_us();
-    int build_ret = build_measure(&mapped, width, height);
+    int build_ret = build_measure(&mapped, width, height,
+                                  roi_x0, roi_y0, scale, dw, dh);
     stage1 = monotonic_us();
     out->convert_us = (uint32_t)(stage1 - stage0);
 
@@ -754,9 +814,6 @@ int rp_green_detect(const VIDEO_FRAME_INFO_S *frame, RPGreenResult *out,
     }
   }
 
-  uint32_t dw = (width + RP_GREEN_DETECT_SCALE - 1) / RP_GREEN_DETECT_SCALE;
-  uint32_t dh = (height + RP_GREEN_DETECT_SCALE - 1) / RP_GREEN_DETECT_SCALE;
-
   close_mask(dw, dh);
   uint64_t stage2 = monotonic_us();
   out->close_us = (uint32_t)(stage2 - stage1);
@@ -778,8 +835,10 @@ int rp_green_detect(const VIDEO_FRAME_INFO_S *frame, RPGreenResult *out,
     uint32_t max_area = 0;
     for (uint32_t i = 0; i < RP_GREEN_MAX_COMPS; i++)
       if (g_comps[i].area > max_area) max_area = g_comps[i].area;
-    printf("[green] dbg frame=%u mask=%u raw=%u cluster=%u max_area=%u\n",
-           out->frame_index, mask_count, comp_count, cluster_count, max_area);
+    printf("[green] dbg frame=%u mask=%u raw=%u cluster=%u max_area=%u "
+           "roi=%u,%u,%ux%u scale=%u\n",
+           out->frame_index, mask_count, comp_count, cluster_count, max_area,
+           roi_x0, roi_y0, dw, dh, scale);
     fflush(stdout);
   }
 
@@ -791,40 +850,64 @@ int rp_green_detect(const VIDEO_FRAME_INFO_S *frame, RPGreenResult *out,
   }
 
   int best_index = -1;
-  float best_score = -1e9f;
-  for (uint32_t i = 0; i < cluster_count; i++) {
-    if (!g_clusters[i].valid) continue;
-    float s = score_cluster(&g_clusters[i], dw, dh,
-                            predicted, px, py,
-                            g_track.age);
-    if (s > best_score) {
-      best_score = s;
-      best_index = (int)i;
+  float best_score = 0.0f;
+  if (scale == 1) {
+    /* ROI locked on target: skip weighted scoring, pick largest area directly. */
+    uint32_t best_area = 0;
+    for (uint32_t i = 0; i < cluster_count; i++) {
+      if (!g_clusters[i].valid) continue;
+      if (g_clusters[i].area >= best_area) {
+        best_area = g_clusters[i].area;
+        best_index = (int)i;
+      }
+    }
+    best_score = (float)best_area;
+  } else {
+    /* Full-frame search: weighted scoring selects among competing candidates. */
+    best_score = -1e9f;
+    for (uint32_t i = 0; i < cluster_count; i++) {
+      if (!g_clusters[i].valid) continue;
+      float s = score_cluster(&g_clusters[i], width, height,
+                              roi_x0, roi_y0, scale,
+                              predicted, px, py,
+                              g_track.age);
+      if (s > best_score) {
+        best_score = s;
+        best_index = (int)i;
+      }
     }
   }
 
   if (best_index >= 0) {
     RPGreenRegion *best = &g_clusters[best_index];
+    float best_fx = (float)roi_x0 + best->cx * (float)scale;
+    float best_fy = (float)roi_y0 + best->cy * (float)scale;
     int accepted = 0;
 
     if (!g_track.valid) {
       g_track.valid = 1;
-      g_track.cx = best->cx;
-      g_track.cy = best->cy;
+      g_track.cx = best_fx;
+      g_track.cy = best_fy;
       g_track.vx = 0.0f;
       g_track.vy = 0.0f;
       g_track.age = 1;
       g_track.missed = 0;
       accepted = 1;
     } else {
-      float d = sqrtf((best->cx - px) * (best->cx - px) +
-                      (best->cy - py) * (best->cy - py));
-      if (d <= RP_GREEN_GATE) {
+      /* Inside ROI (scale==1) the window is already centered on the predicted
+         position, so no extra circle gate; full-frame search still needs it. */
+      int in_gate = (scale == 1);
+      if (!in_gate) {
+        float d = sqrtf((best_fx - px) * (best_fx - px) +
+                        (best_fy - py) * (best_fy - py));
+        in_gate = (d <= RP_GREEN_GATE);
+      }
+      if (in_gate) {
         float old_cx = g_track.cx;
         float old_cy = g_track.cy;
         const float alpha = 0.55f;
-        g_track.cx = alpha * best->cx + (1.0f - alpha) * px;
-        g_track.cy = alpha * best->cy + (1.0f - alpha) * py;
+        g_track.cx = alpha * best_fx + (1.0f - alpha) * px;
+        g_track.cy = alpha * best_fy + (1.0f - alpha) * py;
         g_track.vx = 0.75f * g_track.vx +
                      0.25f * (g_track.cx - old_cx) / 0.005f;
         g_track.vy = 0.75f * g_track.vy +
@@ -833,29 +916,27 @@ int rp_green_detect(const VIDEO_FRAME_INFO_S *frame, RPGreenResult *out,
         g_track.missed = 0;
         accepted = 1;
       } else {
-        g_track.missed++;
-        if (g_track.missed > 6)
-          memset(&g_track, 0, sizeof(g_track));
+        rp_green_track_coast();
       }
     }
 
     if (accepted) {
+      g_track.bw = (int)(best->w * scale);
+      g_track.bh = (int)(best->h * scale);
       out->found = 1;
-      out->cx = g_track.cx * RP_GREEN_DETECT_SCALE;
-      out->cy = g_track.cy * RP_GREEN_DETECT_SCALE;
+      out->cx = g_track.cx;
+      out->cy = g_track.cy;
       out->dx = out->cx - (float)width / 2.0f;
       out->dy = out->cy - (float)height / 2.0f;
-      out->area = best->area * RP_GREEN_DETECT_SCALE * RP_GREEN_DETECT_SCALE;
+      out->area = best->area * scale * scale;
       out->score = best_score;
-      out->bbox_x = best->x * RP_GREEN_DETECT_SCALE;
-      out->bbox_y = best->y * RP_GREEN_DETECT_SCALE;
-      out->bbox_w = best->w * RP_GREEN_DETECT_SCALE;
-      out->bbox_h = best->h * RP_GREEN_DETECT_SCALE;
+      out->bbox_x = (float)roi_x0 + best->x * (float)scale;
+      out->bbox_y = (float)roi_y0 + best->y * (float)scale;
+      out->bbox_w = best->w * (float)scale;
+      out->bbox_h = best->h * (float)scale;
     }
   } else if (g_track.valid) {
-    g_track.missed++;
-    if (g_track.missed > 6)
-      memset(&g_track, 0, sizeof(g_track));
+    rp_green_track_coast();
   }
 
   if (draw_overlay) {
@@ -882,6 +963,16 @@ int rp_green_detect(const VIDEO_FRAME_INFO_S *frame, RPGreenResult *out,
              g_overlay_y ? g_overlay_y[(size_t)(height / 2) * g_overlay_stride0 +
                                        (size_t)(width / 2)] : 999);
       fflush(stdout);
+    }
+
+    /* ROI sampling window: cyan (inset 1px to stay visible at frame edge) */
+    {
+      int rx = (int)roi_x0 + 1;
+      int ry = (int)roi_y0 + 1;
+      int rw = (int)(dw * scale) - 2;
+      int rh = (int)(dh * scale) - 2;
+      if (rw > 2 && rh > 2)
+        overlay_rect(width, height, rx, ry, rw, rh, 180, 160, 20);
     }
 
     if (out->found) {
