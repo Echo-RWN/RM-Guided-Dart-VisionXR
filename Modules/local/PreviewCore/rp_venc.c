@@ -1,7 +1,10 @@
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include "cvi_venc.h"
@@ -11,7 +14,45 @@
 #include "preview_bridge.h"
 #include "rp_camera.h"
 #include "rp_green.h"
+#include "rp_shared_page.h"
 #include "rp_venc.h"
+
+/* Publish the latest green-target result to the C906L via the fixed shared page.
+ * Maps /dev/mem once (uncached) and writes only the Linux-owned half (@0x80). */
+static volatile uint8_t *g_vision_cmd_map = NULL;
+
+static void rp_vision_cmd_init(void)
+{
+  if (g_vision_cmd_map != NULL) return;
+  int fd = open("/dev/mem", O_RDWR | O_SYNC);
+  if (fd < 0) return;
+  void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                 RP_SHARED_PAGE_PHYS & ~0xFFFUL);
+  close(fd);
+  if (p == MAP_FAILED) return;
+  g_vision_cmd_map = (volatile uint8_t *)p + (RP_SHARED_PAGE_PHYS & 0xFFFUL);
+}
+
+static void rp_publish_vision_target(const RPGreenResult *g)
+{
+  if (g_vision_cmd_map == NULL) rp_vision_cmd_init();
+  if (g_vision_cmd_map == NULL) return;
+  volatile uint8_t *b = g_vision_cmd_map;
+  uint32_t seq = *(volatile uint32_t *)(b + RP_CMD_OFF_SEQ) + 1u;
+  if (seq == 0u) seq = 1u;
+  /* Write payload first, then magic, then seq last (consumer keys on seq). */
+  *(volatile uint32_t *)(b + RP_CMD_OFF_FOUND) = g->found ? 1u : 0u;
+  *(volatile float *)(b + RP_CMD_OFF_DX) = g->dx;
+  *(volatile float *)(b + RP_CMD_OFF_DY) = g->dy;
+  *(volatile float *)(b + RP_CMD_OFF_CX) = g->cx;
+  *(volatile float *)(b + RP_CMD_OFF_CY) = g->cy;
+  *(volatile uint32_t *)(b + RP_CMD_OFF_AREA) = g->area;
+  *(volatile uint32_t *)(b + RP_CMD_OFF_FRAME) = g->frame_index;
+  *(volatile uint64_t *)(b + RP_CMD_OFF_TS_MS) = (uint64_t)time(NULL) * 1000ULL;
+  *(volatile uint32_t *)(b + RP_CMD_OFF_MAGIC) = RP_VISION_CMD_MAGIC;
+  __sync_synchronize();
+  *(volatile uint32_t *)(b + RP_CMD_OFF_SEQ) = seq;
+}
 
 #define RP_VPSS_GRP 0
 #define RP_VPSS_CHN 0
@@ -238,6 +279,9 @@ static void *rp_venc_capture_thread(void *arg)
 		{
 			RPGreenResult green;
 			int green_ret = rp_green_detect(&frame, &green, 1);
+			if (green_ret == 0) {
+				rp_publish_vision_target(&green);
+			}
 			static int green_debug_printed = 0;
 			if (!green_debug_printed) {
 				green_debug_printed = 1;
