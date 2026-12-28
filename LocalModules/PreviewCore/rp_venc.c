@@ -1,7 +1,10 @@
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include "cvi_venc.h"
@@ -10,7 +13,46 @@
 
 #include "preview_bridge.h"
 #include "rp_camera.h"
+#include "rp_green.h"
+#include "rp_shared_page.h"
 #include "rp_venc.h"
+
+/* Publish the latest green-target result to the C906L via the fixed shared page.
+ * Maps /dev/mem once (uncached) and writes only the Linux-owned half (@0x80). */
+static volatile uint8_t *g_vision_cmd_map = NULL;
+
+static void rp_vision_cmd_init(void)
+{
+  if (g_vision_cmd_map != NULL) return;
+  int fd = open("/dev/mem", O_RDWR | O_SYNC);
+  if (fd < 0) return;
+  void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                 RP_SHARED_PAGE_PHYS & ~0xFFFUL);
+  close(fd);
+  if (p == MAP_FAILED) return;
+  g_vision_cmd_map = (volatile uint8_t *)p + (RP_SHARED_PAGE_PHYS & 0xFFFUL);
+}
+
+static void rp_publish_vision_target(const RPGreenResult *g)
+{
+  if (g_vision_cmd_map == NULL) rp_vision_cmd_init();
+  if (g_vision_cmd_map == NULL) return;
+  volatile uint8_t *b = g_vision_cmd_map;
+  uint32_t seq = *(volatile uint32_t *)(b + RP_CMD_OFF_SEQ) + 1u;
+  if (seq == 0u) seq = 1u;
+  /* Write payload first, then magic, then seq last (consumer keys on seq). */
+  *(volatile uint32_t *)(b + RP_CMD_OFF_FOUND) = g->found ? 1u : 0u;
+  *(volatile float *)(b + RP_CMD_OFF_DX) = g->dx;
+  *(volatile float *)(b + RP_CMD_OFF_DY) = g->dy;
+  *(volatile float *)(b + RP_CMD_OFF_CX) = g->cx;
+  *(volatile float *)(b + RP_CMD_OFF_CY) = g->cy;
+  *(volatile uint32_t *)(b + RP_CMD_OFF_AREA) = g->area;
+  *(volatile uint32_t *)(b + RP_CMD_OFF_FRAME) = g->frame_index;
+  *(volatile uint64_t *)(b + RP_CMD_OFF_TS_MS) = (uint64_t)time(NULL) * 1000ULL;
+  *(volatile uint32_t *)(b + RP_CMD_OFF_MAGIC) = RP_VISION_CMD_MAGIC;
+  __sync_synchronize();
+  *(volatile uint32_t *)(b + RP_CMD_OFF_SEQ) = seq;
+}
 
 #define RP_VPSS_GRP 0
 #define RP_VPSS_CHN 0
@@ -214,6 +256,13 @@ int rp_venc_init(const RPConfig *cfg)
 static void *rp_venc_capture_thread(void *arg)
 {
 	RPVencFeedQueue *q = (RPVencFeedQueue *)arg;
+	static uint32_t green_log_seq = 0;
+	static int capture_debug_printed = 0;
+
+	if (!capture_debug_printed) {
+		capture_debug_printed = 1;
+		write(2, "[venc] capture thread entered\n", 30);
+	}
 
 	while (!q->stop) {
 		VIDEO_FRAME_INFO_S frame;
@@ -226,6 +275,49 @@ static void *rp_venc_capture_thread(void *arg)
 		if (ret != CVI_SUCCESS)
 			continue;
 		q->captured++;
+
+		{
+			RPGreenResult green;
+			int green_ret = rp_green_detect(&frame, &green, 1);
+			if (green_ret == 0) {
+				rp_publish_vision_target(&green);
+			}
+			static int green_debug_printed = 0;
+			if (!green_debug_printed) {
+				green_debug_printed = 1;
+				printf("[green] first detect ret=%d fmt=%d %ux%u "
+				       "stride0=%u stride1=%u stride2=%u\n",
+				       green_ret,
+				       (int)frame.stVFrame.enPixelFormat,
+				       frame.stVFrame.u32Width,
+				       frame.stVFrame.u32Height,
+				       frame.stVFrame.u32Stride[0],
+				       frame.stVFrame.u32Stride[1],
+				       frame.stVFrame.u32Stride[2]);
+				fflush(stdout);
+			}
+			if (green_ret == 0 &&
+			    (++green_log_seq % 30 == 0)) {
+				if (green.found) {
+					printf("[green] frame=%u found=1 cx=%.1f cy=%.1f "
+					       "dx=%.1f dy=%.1f area=%u raw=%u cluster=%u "
+					       "score=%.2f detect=%uus conv=%u close=%u label=%u\n",
+					       green.frame_index, green.cx, green.cy,
+					       green.dx, green.dy, green.area,
+					       green.raw_components, green.clusters,
+					       green.score, green.detect_us,
+					       green.convert_us, green.close_us, green.label_us);
+				} else {
+					printf("[green] frame=%u found=0 raw=%u cluster=%u "
+					       "detect=%uus conv=%u close=%u label=%u\n",
+					       green.frame_index,
+					       green.raw_components, green.clusters,
+					       green.detect_us,
+					       green.convert_us, green.close_us, green.label_us);
+				}
+				fflush(stdout);
+			}
+		}
 
 		pthread_mutex_lock(&q->mutex);
 		if (q->count < RP_FEED_SLOTS) {

@@ -13,6 +13,38 @@ static SAMPLE_VI_CONFIG_S g_vi_config;
 static SAMPLE_INI_CFG_S g_ini_config;
 static int g_camera_inited = 0;
 
+static int rp_camera_sys_init(SIZE_S stSize)
+{
+	VB_CONFIG_S stVbConf;
+	CVI_U32 u32BlkSize;
+	CVI_U32 u32BlkRotSize;
+	CVI_S32 ret;
+
+	memset(&stVbConf, 0, sizeof(stVbConf));
+	stVbConf.u32MaxPoolCnt = 1;
+
+	u32BlkSize = COMMON_GetPicBufferSize(stSize.u32Width, stSize.u32Height,
+		SAMPLE_PIXEL_FORMAT, DATA_BITWIDTH_8, COMPRESS_MODE_NONE, DEFAULT_ALIGN);
+	u32BlkRotSize = COMMON_GetPicBufferSize(stSize.u32Height, stSize.u32Width,
+		SAMPLE_PIXEL_FORMAT, DATA_BITWIDTH_8, COMPRESS_MODE_NONE, DEFAULT_ALIGN);
+	u32BlkSize = (u32BlkSize > u32BlkRotSize) ? u32BlkSize : u32BlkRotSize;
+
+	stVbConf.astCommPool[0].u32BlkSize = u32BlkSize;
+	stVbConf.astCommPool[0].u32BlkCnt =
+		(stSize.u32Width <= 640 && stSize.u32Height <= 240) ? 12 : 8;
+	stVbConf.astCommPool[0].enRemapMode = VB_REMAP_MODE_CACHED;
+
+	printf("[camera] VB pool BlkSize %u BlkCnt %u\n",
+	       u32BlkSize, stVbConf.astCommPool[0].u32BlkCnt);
+
+	ret = SAMPLE_COMM_SYS_Init(&stVbConf);
+	if (ret != CVI_SUCCESS) {
+		printf("[camera] SAMPLE_COMM_SYS_Init failed: %#x\n", ret);
+		return -1;
+	}
+	return 0;
+}
+
 static int clamp_i32(int v, int lo, int hi)
 {
 	if (v < lo)
@@ -282,9 +314,8 @@ static int rp_camera_init_vi(const RPConfig *cfg)
 
 	printf("[camera] sensor input: %ux%u\n", st_size.u32Width, st_size.u32Height);
 
-	ret = SAMPLE_PLAT_SYS_INIT(st_size);
-	if (ret != CVI_SUCCESS) {
-		printf("[camera] SAMPLE_PLAT_SYS_INIT failed: %#x\n", ret);
+	if (rp_camera_sys_init(st_size) != 0) {
+		printf("[camera] camera VB init failed\n");
 		return -1;
 	}
 
