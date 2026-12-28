@@ -43,7 +43,8 @@ class PreviewCore
 
  private:
   static void BridgePublish(const uint8_t* data, uint32_t len, uint8_t nal_type,
-                            uint8_t frame_end, uint64_t pts_ms, void* ctx);
+                            uint8_t frame_end, uint64_t pts_ms,
+                            const uint8_t* meta_json, uint32_t meta_len, void* ctx);
   static void Worker(PreviewCore* self);
 
   PreviewCoreConfig cfg_{};

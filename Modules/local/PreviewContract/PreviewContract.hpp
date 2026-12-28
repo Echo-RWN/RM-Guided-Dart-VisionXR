@@ -31,6 +31,10 @@ struct PreviewH264Unit
   std::uint32_t timestamp_ms{0};
   std::uint16_t width{0};
   std::uint16_t height{0};
+  /* Per-frame JSON metadata (dxmeteor format 0x0401), attached on frame_end.
+   * Points to static storage owned by the bridge; valid during the callback. */
+  const std::uint8_t* meta_json{nullptr};
+  std::uint32_t meta_len{0};
 };
 
 using PreviewH264TopicPayload = const PreviewH264Unit*;

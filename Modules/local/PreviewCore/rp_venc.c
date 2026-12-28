@@ -54,6 +54,36 @@ static void rp_publish_vision_target(const RPGreenResult *g)
   *(volatile uint32_t *)(b + RP_CMD_OFF_SEQ) = seq;
 }
 
+/* Build one per-frame JSON metadata blob in dxmeteor's format (0x0401) and
+ * hand it to the RTSP publisher as side-band data for this access unit. */
+static void rp_publish_metadata(const RPGreenResult *g)
+{
+  char json[512];
+  int n;
+  float ax = 0.f, ay = 0.f, az = 0.f, gx = 0.f, gy = 0.f, gz = 0.f;
+  volatile uint8_t *b = g_vision_cmd_map;
+
+  if (b && *(volatile uint32_t *)(b + RP_TELEM_OFF_MAGIC) == RP_TELEM_MAGIC) {
+    ax = *(volatile float *)(b + RP_TELEM_OFF_ACCL + 0);
+    ay = *(volatile float *)(b + RP_TELEM_OFF_ACCL + 4);
+    az = *(volatile float *)(b + RP_TELEM_OFF_ACCL + 8);
+    gx = *(volatile float *)(b + RP_TELEM_OFF_GYRO + 0);
+    gy = *(volatile float *)(b + RP_TELEM_OFF_GYRO + 4);
+    gz = *(volatile float *)(b + RP_TELEM_OFF_GYRO + 8);
+  }
+
+  n = snprintf(json, sizeof(json),
+               "{\"f\":%d,\"box\":{\"x\":%u,\"y\":%u,\"w\":%u,\"h\":%u},"
+               "\"imu\":{\"ax\":%.4f,\"ay\":%.4f,\"az\":%.4f,"
+               "\"gx\":%.4f,\"gy\":%.4f,\"gz\":%.4f}}",
+               g->found ? 1 : 0,
+               g->bbox_x, g->bbox_y, g->bbox_w, g->bbox_h,
+               ax, ay, az, gx, gy, gz);
+  if (n > 0 && n < (int)sizeof(json)) {
+    preview_bridge_set_metadata((const uint8_t *)json, (uint32_t)n);
+  }
+}
+
 #define RP_VPSS_GRP 0
 #define RP_VPSS_CHN 0
 #define RP_VENC_CHN 0
@@ -281,6 +311,7 @@ static void *rp_venc_capture_thread(void *arg)
 			int green_ret = rp_green_detect(&frame, &green, 1);
 			if (green_ret == 0) {
 				rp_publish_vision_target(&green);
+				rp_publish_metadata(&green);
 			}
 			static int green_debug_printed = 0;
 			if (!green_debug_printed) {
@@ -459,8 +490,14 @@ int rp_venc_run(RPConfig *cfg, const char *cfg_path,
 				const uint8_t *data = p->pu8Addr + p->u32Offset;
 				uint32_t len = p->u32Len - p->u32Offset;
 				uint8_t nal_type = (uint8_t)(p->DataType.enH264EType & 0xff);
-				uint8_t frame_end = p->bFrameEnd ? 1 : 0;
 				uint64_t pts_ms = (uint64_t)(p->u64PTS / 1000000);
+				/* This SDK does not set bFrameEnd; packs of one access unit
+				 * share u64PTS, so a PTS change (or the last pack) marks the
+				 * frame end. */
+				int last = (i + 1 == stream.u32PackCount ||
+				            i + 1 == RP_MAX_PACKS);
+				uint8_t frame_end =
+				    (last || stream.pstPack[i + 1].u64PTS != p->u64PTS) ? 1 : 0;
 
 				if (!data || len == 0)
 					continue;

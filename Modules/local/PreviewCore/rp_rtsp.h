@@ -12,6 +12,8 @@ typedef struct {
 	uint64_t pts_ms;
 	const uint8_t *data;
 	uint32_t len;
+	const uint8_t *meta_json;
+	uint32_t meta_len;
 } RPH264Nal;
 
 int rp_rtsp_init(const RPConfig *cfg);

@@ -21,7 +21,8 @@ int rtsp_bridge_init(uint16_t port, uint32_t fps)
 }
 
 void rtsp_bridge_push(const uint8_t *data, uint32_t len, uint8_t nal_type,
-                      uint8_t frame_end, uint64_t pts_ms)
+                      uint8_t frame_end, uint64_t pts_ms,
+                      const uint8_t *meta_json, uint32_t meta_len)
 {
 	RPH264Nal nal;
 	memset(&nal, 0, sizeof(nal));
@@ -30,6 +31,8 @@ void rtsp_bridge_push(const uint8_t *data, uint32_t len, uint8_t nal_type,
 	nal.pts_ms = pts_ms;
 	nal.data = data;
 	nal.len = len;
+	nal.meta_json = meta_json;
+	nal.meta_len = meta_len;
 	pthread_mutex_lock(&g_lock);
 	rp_rtsp_push_h264(&nal);
 	pthread_mutex_unlock(&g_lock);

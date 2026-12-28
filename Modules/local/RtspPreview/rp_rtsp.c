@@ -23,6 +23,7 @@ typedef struct {
 	size_t req_len;
 	int playing;
 	int need_params;
+	int meta_enabled;
 } RTSPClient;
 
 static int g_listen_fd = -1;
@@ -136,6 +137,7 @@ static void close_client(RTSPClient *c)
 	c->req_len = 0;
 	c->playing = 0;
 	c->need_params = 0;
+	c->meta_enabled = 0;
 }
 
 static void send_sdp(int fd, const char *cseq)
@@ -173,8 +175,12 @@ static void send_sdp(int fd, const char *cseq)
 	         "m=video 0 RTP/AVP 96\r\n"
 	         "a=rtpmap:96 H264/90000\r\n"
 	         "a=fmtp:96 %s\r\n"
-	         "a=control:rtsp://0.0.0.0:%u%s/track0\r\n",
-	         fmtp, g_cfg.rtsp_port, g_cfg.rtsp_path);
+	         "a=control:rtsp://0.0.0.0:%u%s/track0\r\n"
+	         "m=application 0 RTP/AVP 98\r\n"
+	         "a=rtpmap:98 vnd.onvif.metadata/90000\r\n"
+	         "a=control:rtsp://0.0.0.0:%u%s/track1\r\n",
+	         fmtp, g_cfg.rtsp_port, g_cfg.rtsp_path,
+	         g_cfg.rtsp_port, g_cfg.rtsp_path);
 
 	snprintf(extra, sizeof(extra),
 	         "Content-Type: application/sdp\r\n"
@@ -246,10 +252,17 @@ static void handle_request(RTSPClient *c, const char *req)
 	} else if (!strcmp(method, "DESCRIBE")) {
 		send_sdp(fd, cseq);
 	} else if (!strcmp(method, "SETUP")) {
+		/* Keep legacy single-track clients (gst-play, ffmpeg, dart-rec) on
+		 * interleaved=0-1; only dxmeteor's track1 SETUP gets 2-3. */
+		const char *ch = strstr(uri, "track1") ? "2-3" : "0-1";
+		/* Mark metadata-enabled on the client's SETUP of track1; dxmeteor
+		 * SETUPs track0 then track1 on the same TCP connection. */
+		if (ch[0] == '2')
+			c->meta_enabled = 1;
 		snprintf(extra, sizeof(extra),
-		         "Transport: RTP/AVP/TCP;unicast;interleaved=0-1;ssrc=%08x\r\n"
+		         "Transport: RTP/AVP/TCP;unicast;interleaved=%s;ssrc=%08x\r\n"
 		         "Session: 1;timeout=60\r\n",
-		         g_rtp_ssrc);
+		         ch, g_rtp_ssrc);
 		send_reply(fd, 200, "OK", cseq, extra, NULL);
 	} else if (!strcmp(method, "PLAY")) {
 		c->playing = 1;
@@ -292,8 +305,8 @@ static void process_requests(RTSPClient *c)
 	}
 }
 
-static void rtp_send(RTSPClient *c, uint8_t channel, const uint8_t *payload,
-                     size_t len, int marker)
+static void rtp_send(RTSPClient *c, uint8_t channel, uint8_t pt,
+                     const uint8_t *payload, size_t len, int marker)
 {
 	uint8_t pkt[2048];
 	size_t off = 0;
@@ -315,7 +328,7 @@ static void rtp_send(RTSPClient *c, uint8_t channel, const uint8_t *payload,
 	pkt[off++] = (uint8_t)(len + 12);
 
 	pkt[off++] = 0x80;
-	pkt[off++] = (uint8_t)(96 | (marker ? 0x80 : 0));
+	pkt[off++] = (uint8_t)(pt | (marker ? 0x80 : 0));
 	pkt[off++] = (uint8_t)(g_rtp_seq >> 8);
 	pkt[off++] = (uint8_t)g_rtp_seq++;
 	pkt[off++] = (uint8_t)(g_rtp_ts >> 24);
@@ -344,7 +357,7 @@ static void send_nal(RTSPClient *c, const uint8_t *nal, uint32_t len, int marker
 
 	if (len <= RP_RTP_PAYLOAD_MAX) {
 		memcpy(payload, nal, len);
-		rtp_send(c, 0, payload, len, marker);
+		rtp_send(c, 0, 96, payload, len, marker);
 		return;
 	}
 
@@ -363,7 +376,7 @@ static void send_nal(RTSPClient *c, const uint8_t *nal, uint32_t len, int marker
 		payload[1] = (uint8_t)((start ? 0x80 : 0) | (end ? 0x40 : 0) |
 		                       (nal[0] & 0x1f));
 		memcpy(payload + 2, nal + pos, chunk);
-		rtp_send(c, 0, payload, chunk + 2, marker && end);
+		rtp_send(c, 0, 96, payload, chunk + 2, marker && end);
 		pos += chunk;
 	}
 }
@@ -538,6 +551,12 @@ int rp_rtsp_push_h264(const RPH264Nal *nal)
 			c->need_params = 0;
 		}
 		send_nal(c, data, len, nal->frame_end);
+		if (nal->frame_end && nal->meta_json && nal->meta_len > 0 &&
+		    c->meta_enabled) {
+			/* Same RTP timestamp as this access unit; sent after the last
+			 * video NAL so dxmeteor can link metadata by timestamp. */
+			rtp_send(c, 2, 98, nal->meta_json, nal->meta_len, 1);
+		}
 	}
 
 	if (nal->frame_end)

@@ -46,7 +46,8 @@ PreviewCore::~PreviewCore()
 }
 
 void PreviewCore::BridgePublish(const uint8_t* data, uint32_t len, uint8_t nal_type,
-                                uint8_t frame_end, uint64_t pts_ms, void* ctx)
+                                uint8_t frame_end, uint64_t pts_ms,
+                                const uint8_t* meta_json, uint32_t meta_len, void* ctx)
 {
   PreviewCore* self = static_cast<PreviewCore*>(ctx);
   if (self == nullptr || data == nullptr || len == 0)
@@ -63,6 +64,8 @@ void PreviewCore::BridgePublish(const uint8_t* data, uint32_t len, uint8_t nal_t
   unit.timestamp_ms = static_cast<uint32_t>(pts_ms);
   unit.width = static_cast<uint16_t>(self->cfg_.width);
   unit.height = static_cast<uint16_t>(self->cfg_.height);
+  unit.meta_json = meta_json;
+  unit.meta_len = meta_len;
 
   PreviewH264TopicPayload payload = &unit;
   self->output_topic_.PublishFromCallback(

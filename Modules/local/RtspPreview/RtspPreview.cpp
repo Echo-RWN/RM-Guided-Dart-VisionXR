@@ -49,7 +49,7 @@ void RtspPreview::OnAccessUnit(
 
   const PreviewH264Unit& unit = **message.data;
   rtsp_bridge_push(unit.data, unit.len, unit.nal_type, unit.frame_end,
-                   unit.timestamp_ms);
+                   unit.timestamp_ms, unit.meta_json, unit.meta_len);
 }
 
 void RtspPreview::PollThread(RtspPreview* self)

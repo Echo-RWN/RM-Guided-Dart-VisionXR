@@ -22,4 +22,10 @@
 #define RP_CMD_OFF_FRAME       0xA0
 #define RP_CMD_OFF_TS_MS       0xA8
 
+/* C906L -> Linux half (@0x00), matches ActionXR/User/shared_page.hpp */
+#define RP_TELEM_OFF_MAGIC     0x00
+#define RP_TELEM_OFF_GYRO      0x18   /* float[3], rad/s */
+#define RP_TELEM_OFF_ACCL      0x24   /* float[3], g */
+#define RP_TELEM_MAGIC         0x41585231UL  /* "AXR1" */
+
 #endif
