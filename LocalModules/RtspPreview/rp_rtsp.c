@@ -529,6 +529,15 @@ int rp_rtsp_push_h264(const RPH264Nal *nal)
 	if (len < 2)
 		return 0;
 
+	/* Anchor the 90 kHz RTP clock to the frame's real PTS (u64PTS/1000 ms
+	 * * 90). All NALs of one access unit share pts_ms, so setting this on
+	 * every call keeps the whole frame (and its metadata) on one timestamp.
+	 * Incrementing by a fixed 90000/fps per frame assumed a constant frame
+	 * rate; the real encoder rate fluctuates (~30.8 vs configured 30), so the
+	 * RTP clock drifted from wall time and the player's jitterbuffer
+	 * accumulated latency over time. */
+	g_rtp_ts = (uint32_t)((uint64_t)nal->pts_ms * 90ULL);
+
 	type = data[0] & 0x1f;
 	if (type == 7 && len <= sizeof(g_sps)) {
 		memcpy(g_sps, data, len);
@@ -559,8 +568,6 @@ int rp_rtsp_push_h264(const RPH264Nal *nal)
 		}
 	}
 
-	if (nal->frame_end)
-		g_rtp_ts += 90000 / (g_cfg.fps ? g_cfg.fps : 15);
 	return 0;
 }
 

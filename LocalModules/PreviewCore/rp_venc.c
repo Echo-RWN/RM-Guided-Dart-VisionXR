@@ -490,7 +490,8 @@ int rp_venc_run(RPConfig *cfg, const char *cfg_path,
 				const uint8_t *data = p->pu8Addr + p->u32Offset;
 				uint32_t len = p->u32Len - p->u32Offset;
 				uint8_t nal_type = (uint8_t)(p->DataType.enH264EType & 0xff);
-				uint64_t pts_ms = (uint64_t)(p->u64PTS / 1000000);
+				/* u64PTS is in microseconds; /1000 gives milliseconds. */
+				uint64_t pts_ms = (uint64_t)(p->u64PTS / 1000);
 				/* This SDK does not set bFrameEnd; packs of one access unit
 				 * share u64PTS, so a PTS change (or the last pack) marks the
 				 * frame end. */
